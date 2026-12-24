@@ -6,13 +6,13 @@ The 39 Windows power plans tested in the video, the script that applies any of t
 > Some of these plans can trigger a blue screen (BSOD) or instability on certain hardware. Apply at your own risk. Create a System Restore Point first; the apply script does this for you. Recovery steps are in [Restore to default](#restore-to-default).
 
 > [!IMPORTANT]
-> **Import issues on recent Windows 11 builds (24H2 / 25H2 / 26H2): new v2 scripts (2026-10-29).**
+> **Import issues on recent Windows 11 builds (24H2 / 25H2 / 26H2): new v2 scripts.**
 > The original script ran `powercfg /import` directly on the downloaded file and trusted its exit code.
 > When the folder sits in OneDrive (online-only files), on a USB or network drive, inside an unextracted ZIP,
 > or under a path with special characters, the import can fail or report success without creating the plan.
 > v2 copies each plan to a local temp folder first, verifies every import, falls back to two alternative
 > import methods, and never creates duplicates. **Download the repository again** and use the new scripts.
-> We have not been able to confirm a single root cause for every report yet. Still failing? Run `Diagnose (attach log to bug reports).bat` and open an issue with the log attached.
+> I have not been able to confirm a single root cause for every report yet. Still failing? Run `Diagnose (attach log to bug reports).bat` and open an issue with the log attached.
 
 ## Contents
 
@@ -96,3 +96,7 @@ Plan names are identical across the spreadsheets, `index.html`, and the `.pow` f
 ## Notes
 
 Plans are kept under their original file names. Credit for each plan belongs to its author.
+
+## Related
+
+[Verified-Tweaks](https://github.com/AlchemyTweaks/Verified-Tweaks) has my results for single tweaks, and here is [how to benchmark a change](https://alchemytweaks.com/guides/benchmark-a-tweak) on your own PC.
