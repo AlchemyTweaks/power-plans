@@ -23,8 +23,10 @@ WHAT THIS FOLDER CONTAINS
   Diagnose (attach log to bug reports).bat ... Checks your system and
                               writes a log to logs\. Attach it to any
                               GitHub issue.
-  PowerPlanTool.ps1 ......... The engine used by all .bat files (v2).
+  PowerPlanTool.ps1 ......... The engine used by all .bat files.
   plans-manifest.json ....... Plan names, SHA-256 hashes, stable GUIDs.
+  plans-settings.json ....... The values of every plan, used when Windows
+                              refuses to import a .pow file directly.
   Resolve-PowerSettingNames.ps1 ... Run once to fill EVERY setting
                               name (see "SETTING NAMES" below).
   README.txt ................ This file.

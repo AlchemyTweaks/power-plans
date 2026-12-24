@@ -5,18 +5,10 @@ The 39 Windows power plans tested in the video, the script that applies any of t
 > [!WARNING]
 > Some of these plans can trigger a blue screen (BSOD) or instability on certain hardware. Apply at your own risk. Create a System Restore Point first; the apply script does this for you. Recovery steps are in [Restore to default](#restore-to-default).
 
-> [!CAUTION]
-> **Known problems, fix in progress.** On my own PC (Windows 11 25H2) the current script imported 23 of the 39 plans and failed on the other 16.
-> Do not use `[C]` in the menu for now. It looks for duplicates by name only, so it can offer to delete plans you added yourself.
-
 > [!IMPORTANT]
-> **Import issues on recent Windows 11 builds (24H2 / 25H2 / 26H2): new v2 scripts.**
-> The original script ran `powercfg /import` directly on the downloaded file and trusted its exit code.
-> When the folder sits in OneDrive (online-only files), on a USB or network drive, inside an unextracted ZIP,
-> or under a path with special characters, the import can fail or report success without creating the plan.
-> v2 copies each plan to a local temp folder first, verifies every import, falls back to two alternative
-> import methods, and never creates duplicates. **Download the repository again** and use the new scripts.
-> I have not been able to confirm a single root cause for every report yet. Still failing? Run `Diagnose (attach log to bug reports).bat` and open an issue with the log attached.
+> **Import fixed in v2.1.** Before this version, 16 of the 39 plans could fail to import, including EndGame and both Arsenza plans.
+> If a plan did not work for you, **download the repository again**, extract the ZIP and run `Import All Power Plans (Run as Admin).bat`.
+> Plans that are already installed by v2 are skipped, so there is nothing to delete first.
 
 ## Contents
 
@@ -41,7 +33,7 @@ Run `Import All Power Plans (Run as Admin).bat` in `apply-power-plans/`. Every p
 Control Panel > Power Options (`powercfg.cpl`) without being activated. Each plan gets a stable GUID derived
 from its file, so running it again skips plans that are already installed instead of creating duplicates.
 
-### How the v2 import works
+### How the import works
 
 For every plan, `PowerPlanTool.ps1`:
 
@@ -50,16 +42,24 @@ For every plan, `PowerPlanTool.ps1`:
 2. Checks the file: registry hive signature and SHA-256 against `plans-manifest.json`.
 3. Imports it with `powercfg /import` into a stable GUID and **verifies** that the plan now exists.
 4. If that fails, retries `powercfg /import` without a GUID and detects the new plan.
-5. If that also fails, rebuilds the plan: loads the `.pow` as a temporary registry hive, duplicates the
-   closest built-in plan and applies every setting with `powercfg /setacvalueindex` / `/setdcvalueindex`.
-   Settings that do not exist on your Windows build or hardware are skipped and listed in the log.
+5. If Windows still refuses the file, rebuilds the plan: duplicates the closest built-in plan and applies every
+   value from `plans-settings.json` with `powercfg /setacvalueindex` / `/setdcvalueindex`. Values that your PC
+   does not accept are skipped and listed in the log.
 6. Activates the plan and verifies it with `powercfg /getactivescheme`. Group Policy overrides and
    Modern Standby (S0) systems are detected and reported; the tool never changes them.
 
+Windows refuses a whole `.pow` file when a single value in it is stored in the wrong format, which is the case in 12 of
+these plans. Four more were refused on my PC, most likely because they contain a setting that does not exist there.
+
+On my PC (Windows 11 25H2) all 39 plans install: 23 by normal import and 16 by rebuild. A rebuilt plan is not always
+an exact copy. There, up to 12 values per plan were not accepted by Windows, and up to 5 values that the plan
+does not define stayed from the built-in base plan. The log lists all of them.
+
 Every run writes a log to `apply-power-plans/logs/`.
 
-The Apply menu also offers `[C]` to remove duplicate copies left by the old script (by plan name; built-in
-plans and the active plan are never touched, and you must type `YES` to confirm).
+The Apply menu also offers `[C]` to remove duplicate copies left by the old script. It lists a plan only when it has the
+same name and exactly the same values as a published plan, and an exact copy installed by this tool stays in place.
+Built-in plans and the active plan are never touched, and you must type `YES` to confirm.
 
 ### Troubleshooting
 

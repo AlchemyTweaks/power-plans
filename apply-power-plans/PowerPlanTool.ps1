@@ -1,5 +1,5 @@
 # ============================================================================
-#  Alchemy Tweaks - Power Plan Tool  (v2)
+#  Alchemy Tweaks - Power Plan Tool  (v2.1)
 #  One engine for: Apply (pick + activate), ImportAll, Diagnose, Cleanup.
 #
 #  Why v2: v1 called "powercfg /import" directly on the file inside the
@@ -19,9 +19,13 @@
 #   4. Three import strategies, tried in order:
 #        A. powercfg /import <file> <stable GUID>
 #        B. powercfg /import <file>            (GUID diff before/after)
-#        C. Rebuild: load the .pow as a registry hive (read-only use),
-#           duplicate a built-in base scheme and apply every setting with
-#           powercfg /setacvalueindex + /setdcvalueindex.
+#        C. Rebuild: duplicate a built-in base scheme and apply every setting
+#           with powercfg /setacvalueindex + /setdcvalueindex. The values come
+#           from plans-settings.json (read from the same .pow files). A .pow that
+#           is not listed there is loaded as a registry hive instead.
+#      Why C matters: powercfg /import refuses a whole plan when one value is
+#      stored as REG_BINARY instead of REG_DWORD, or when a setting does not
+#      exist on the PC. C skips only what the PC does not have.
 #   5. Stable GUID per plan (derived from file hash): re-running never creates
 #      duplicates; an already-installed plan is reused.
 #   6. Activation is verified with /getactivescheme; Group Policy overrides
@@ -38,7 +42,7 @@ param(
     [switch]$NoPause
 )
 
-$ToolVersion = '2.0.0'
+$ToolVersion = '2.1.0'
 $ErrorActionPreference = 'Continue'
 Set-StrictMode -Off
 
@@ -48,6 +52,7 @@ Set-StrictMode -Off
 $ScriptDir    = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $PlansDir     = Join-Path $ScriptDir 'plans'
 $ManifestPath = Join-Path $ScriptDir 'plans-manifest.json'
+$SettingsPath = Join-Path $ScriptDir 'plans-settings.json'
 
 $GUID_BALANCED  = '381b4222-f694-41f0-9685-ff5bb260df2e'
 $GUID_HIGHPERF  = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
@@ -71,6 +76,7 @@ $RegExe   = Join-Path $SysDir 'reg.exe'
 # Logging
 # ---------------------------------------------------------------------------
 $script:LogFile = $null
+$script:ExitCode = 0
 function Initialize-Log {
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
     $candidates = @((Join-Path $ScriptDir 'logs'), (Join-Path ([IO.Path]::GetTempPath()) 'AlchemyPowerPlans\logs'))
@@ -95,6 +101,7 @@ function Write-Log {
 }
 function Exit-Tool {
     param([int]$Code = 0)
+    if ($script:StageDir -and -not (Get-ChildItem -LiteralPath $script:StageDir -Force -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $script:StageDir -Force -ErrorAction SilentlyContinue }
     if ($script:LogFile) { Write-Host ''; Write-Host "Log file: $script:LogFile" -ForegroundColor DarkGray }
     if (-not $NoPause) { Write-Host ''; Read-Host 'Press Enter to exit' | Out-Null }
     exit $Code
@@ -108,7 +115,7 @@ function Invoke-Native {
     $old = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     try {
-        $out = & $Exe @Arguments 2>&1 | ForEach-Object { "$_" }
+        $out = & $Exe @Arguments 2>&1 | ForEach-Object { if ($_ -is [Management.Automation.ErrorRecord]) { $_.Exception.Message } else { "$_" } } | Where-Object { $_ -and $_ -notmatch '^System\.Management\.Automation\.RemoteException$' }
         $code = $LASTEXITCODE
     } catch {
         $out = @("$_"); $code = -1
@@ -254,7 +261,7 @@ function Get-StagedPlan {
     if (-not $guid -or ($hash -ne $Plan.Sha256)) { $guid = Get-StableGuid $bytes }
     $dest = Join-Path (Get-StageDir) ("plan_{0}.pow" -f $guid.Substring(0, 8))
     [IO.File]::WriteAllBytes($dest, $bytes)    # new file: no Zone.Identifier, local disk, ASCII name
-    return [pscustomobject]@{ Path = $dest; Guid = $guid.ToLower(); Bytes = $bytes.Length }
+    return [pscustomobject]@{ Path = $dest; Guid = $guid.ToLower(); Bytes = $bytes.Length; Hash = $hash }
 }
 
 function Remove-Staged {
@@ -278,29 +285,41 @@ function ConvertTo-UInt32Value {
     }
     try { return [uint32]([int64]$Value -band 0xFFFFFFFFL) } catch { return $null }
 }
-function Import-PlanByRebuild {
-    param([string]$StagedPath, [string]$TargetGuid, [string]$Name)
+$script:SettingsDb = $null
+function Get-PublishedSettings {
+    # Values of a published plan from plans-settings.json, or $null if the plan is not listed.
+    param([string]$Hash)
+    if (-not $Hash) { return $null }
+    if ($null -eq $script:SettingsDb) {
+        $script:SettingsDb = $false
+        if (Test-Path -LiteralPath $SettingsPath) {
+            try { $script:SettingsDb = ([IO.File]::ReadAllText($SettingsPath, [Text.Encoding]::UTF8) | ConvertFrom-Json).plans }
+            catch { Write-Log "plans-settings.json could not be parsed: $_" 'WARN' }
+        }
+    }
+    if (-not $script:SettingsDb) { return $null }
+    $prop = $script:SettingsDb.PSObject.Properties[$Hash]
+    if (-not $prop) { return $null }
+    $settings = @()
+    foreach ($row in $prop.Value) {
+        $settings += [pscustomobject]@{ Sub = $row[0]; Setting = $row[1]; AC = $row[2]; DC = $row[3] }
+    }
+    return $settings
+}
+function Get-HiveSettings {
+    param([string]$StagedPath, [string]$TargetGuid)
     $mount = 'ALCHEMY_POW_' + $TargetGuid.Substring(0, 8)
     $mountPs = "Registry::HKEY_LOCAL_MACHINE\$mount"
     $r = Invoke-Native -Exe $RegExe -Arguments @('load', "HKLM\$mount", $StagedPath)
     if ($r.ExitCode -ne 0) { Write-Log "    reg load failed: $($r.Output)" 'WARN'; return $null }
     $settings = @()
-    $friendly = $Name; $desc = 'Imported by Alchemy Power Plan Tool (rebuild mode)'
-    $personality = $null
     try {
-        $rootProps = Get-ItemProperty -LiteralPath $mountPs -ErrorAction SilentlyContinue
-        if ($rootProps.FriendlyName) {
-            $fn = [string]$rootProps.FriendlyName
-            $mm = [regex]::Match($fn, '^@[^,]+,-?\d+,(.*)$'); if ($mm.Success) { $fn = $mm.Groups[1].Value }
-            if ($fn) { $friendly = $fn }
-        }
         foreach ($sub in @(Get-ChildItem -LiteralPath $mountPs -ErrorAction SilentlyContinue)) {
             $subName = $sub.PSChildName
             if ($subName -notmatch "^$GuidRx$") { continue }
             $p = Get-ItemProperty -LiteralPath $sub.PSPath -ErrorAction SilentlyContinue
             if ($p -and (($p.PSObject.Properties.Name -contains 'ACSettingIndex') -or ($p.PSObject.Properties.Name -contains 'DCSettingIndex'))) {
                 $settings += [pscustomobject]@{ Sub = $GUID_NO_SUBGRP; Setting = $subName; AC = (ConvertTo-UInt32Value $p.ACSettingIndex); DC = (ConvertTo-UInt32Value $p.DCSettingIndex) }
-                if ($subName -eq $GUID_PERSONALITY) { $personality = ConvertTo-UInt32Value $p.ACSettingIndex }
             }
             foreach ($set in @(Get-ChildItem -LiteralPath $sub.PSPath -ErrorAction SilentlyContinue)) {
                 if ($set.PSChildName -notmatch "^$GuidRx$") { continue }
@@ -313,7 +332,7 @@ function Import-PlanByRebuild {
             }
         }
     } finally {
-        $rootProps = $null; $p = $null; $q = $null; $sub = $null; $set = $null
+        $p = $null; $q = $null; $sub = $null; $set = $null
         [GC]::Collect(); [GC]::WaitForPendingFinalizers()
         $unloaded = $false
         for ($i = 0; $i -lt 5 -and -not $unloaded; $i++) {
@@ -322,7 +341,42 @@ function Import-PlanByRebuild {
         }
         if (-not $unloaded) { Write-Log "    Could not unload temporary hive HKLM\$mount (harmless; it disappears after reboot)." 'WARN' }
     }
-    if ($settings.Count -eq 0) { Write-Log '    No settings could be read from the hive.' 'WARN'; return $null }
+    return $settings
+}
+function Get-BaseLeftoverCount {
+    # The new scheme starts as a copy of a built-in one, so it can keep a few values the plan does not
+    # define. Windows protects those registry values, so they are only counted and logged. Read-only.
+    param([string]$Guid, $Settings)
+    $root = "Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\$Guid"
+    if ($Guid -notmatch "^$GuidRx$") { return 0 }
+    $want = @{}
+    foreach ($s in $Settings) {
+        if ($null -ne $s.AC) { $want["$($s.Sub)/$($s.Setting)/ACSettingIndex".ToLower()] = 1 }
+        if ($null -ne $s.DC) { $want["$($s.Sub)/$($s.Setting)/DCSettingIndex".ToLower()] = 1 }
+    }
+    $left = 0
+    foreach ($sub in @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
+        foreach ($k in @($sub) + @(Get-ChildItem -LiteralPath $sub.PSPath -ErrorAction SilentlyContinue)) {
+            $parent = $(if ($k.PSPath -eq $sub.PSPath) { $GUID_NO_SUBGRP } else { $sub.PSChildName })
+            foreach ($v in 'ACSettingIndex', 'DCSettingIndex') {
+                if ($want.ContainsKey("$parent/$($k.PSChildName)/$v".ToLower())) { continue }
+                if ($k.GetValueNames() -notcontains $v) { continue }
+                $left++
+                Write-Log "      kept from the base scheme: $parent/$($k.PSChildName) $v = $($k.GetValue($v))" -Quiet
+            }
+        }
+    }
+    return $left
+}
+function Import-PlanByRebuild {
+    param([string]$StagedPath, [string]$TargetGuid, [string]$Name, [string]$Hash)
+    $friendly = $Name; $desc = 'Imported by Alchemy Power Plan Tool (rebuild mode)'
+    $settings = @(Get-PublishedSettings $Hash)
+    if ($settings.Count -eq 0 -or $null -eq $settings[0]) { $settings = @(Get-HiveSettings -StagedPath $StagedPath -TargetGuid $TargetGuid) }
+    $settings = @($settings | Where-Object { $_ })
+    if ($settings.Count -eq 0) { Write-Log '    No settings could be read from the plan.' 'WARN'; return $null }
+    $personality = $null
+    foreach ($s in $settings) { if ($s.Setting -eq $GUID_PERSONALITY) { $personality = $s.AC } }
 
     # Pick the closest built-in base: personality 0 = saver, 1 = high perf, 2 = balanced
     $bases = @()
@@ -330,7 +384,7 @@ function Import-PlanByRebuild {
     $bases += @($GUID_HIGHPERF, $GUID_BALANCED)
     $created = $false
     foreach ($b in ($bases | Select-Object -Unique)) {
-        if (-not (Test-SchemeExists $b)) { continue }
+        # Windows can duplicate a built-in scheme even when it is not listed, so just try it.
         $d = Invoke-PowerCfg @('/duplicatescheme', $b, $TargetGuid)
         if ($d.ExitCode -eq 0 -and (Test-SchemeExists $TargetGuid)) { $created = $true; Write-Log "    Base scheme: $b" -Quiet; break }
     }
@@ -352,9 +406,11 @@ function Import-PlanByRebuild {
     $uniqueFailed = @($failed | Select-Object -Unique)
     Write-Log ("    Rebuild applied {0} values, {1} rejected." -f $ok, $fail)
     if ($uniqueFailed.Count -gt 0) {
-        Write-Log ("    {0} setting(s) do not exist on this Windows build/hardware and were skipped." -f $uniqueFailed.Count) 'WARN'
+        Write-Log ("    {0} setting(s) were skipped: they do not exist on this PC, or Windows does not accept the value." -f $uniqueFailed.Count) 'WARN'
         foreach ($x in $uniqueFailed) { Write-Log "      skipped: $x" -Quiet }
     }
+    $extra = Get-BaseLeftoverCount -Guid $TargetGuid -Settings $settings
+    if ($extra -gt 0) { Write-Log ("    {0} value(s) that the plan does not define were kept from the built-in base plan (listed in the log)." -f $extra) }
     return [pscustomobject]@{ Applied = $ok; Rejected = $fail }
 }
 
@@ -395,8 +451,8 @@ function Install-Plan {
         }
         # Strategy C
         if (-not $result) {
-            Write-Log "    powercfg /import failed for $label; trying rebuild mode..." 'WARN'
-            $c = Import-PlanByRebuild -StagedPath $st.Path -TargetGuid $guid -Name $label
+            Write-Log "    powercfg /import refused $label; setting its values one by one (a few seconds)..." 'WARN'
+            $c = Import-PlanByRebuild -StagedPath $st.Path -TargetGuid $guid -Name $(if ($Plan.FriendlyName) { $Plan.FriendlyName } else { $label }) -Hash $st.Hash
             if ($c -and (Test-SchemeExists $guid)) {
                 $result = [pscustomobject]@{ Guid = $guid; Method = ("rebuild ({0} values, {1} skipped)" -f $c.Applied, $c.Rejected) }
             }
@@ -570,12 +626,13 @@ function Invoke-Apply {
     if ($ok -notmatch '^[Yy]') { Write-Log 'Cancelled.' 'WARN'; return }
     $res = Install-Plan $plan
     if (-not $res) {
+        $script:ExitCode = 4
         Write-Log 'The plan could not be installed. Run [D] Diagnose and attach the log to your report.' 'ERROR'
         return
     }
     if (Set-ActivePlan -Guid $res.Guid -Label $plan.DisplayName) {
         Write-Log 'If the system becomes unstable: run again and press [R] to restore Balanced.' 'WARN'
-    }
+    } else { $script:ExitCode = 4 }
 }
 function Invoke-ImportAll {
     param($Catalog)
@@ -588,7 +645,7 @@ function Invoke-ImportAll {
     Write-Log ''
     Write-Log ("Done. Imported {0}, already present {1}, failed {2} (of {3})." -f $ok, $skip, $fail, $Catalog.Count) $(if ($fail) { 'WARN' } else { 'OK' })
     Write-Log 'Open Power Options with: powercfg.cpl   (use "Show additional plans" if needed)'
-    if ($fail -gt 0) { Write-Log 'Some plans failed. Run Diagnose ([D]) and attach the log to your GitHub issue.' 'WARN' }
+    if ($fail -gt 0) { $script:ExitCode = 4; Write-Log 'Some plans failed. Run Diagnose ([D]) and attach the log to your GitHub issue.' 'WARN' }
 }
 function Invoke-Diagnose {
     param($Catalog)
@@ -602,42 +659,83 @@ function Invoke-Diagnose {
         catch { $bad++; Write-Log "  File problem: $($p.File.Name) - $($_.Exception.Message)" 'ERROR' }
     }
     Write-Log ("File check: {0} of {1} plan files readable and valid." -f ($Catalog.Count - $bad), $Catalog.Count) $(if ($bad) { 'WARN' } else { 'OK' })
-    # Round-trip test with the smallest plan into a throw-away GUID
-    $probe = $Catalog | Sort-Object { $_.File.Length } | Select-Object -First 1
-    if ($probe) {
-        $tmpGuid = [guid]::NewGuid().ToString()
+    # Round-trip test: import every plan under a throw-away GUID, then delete it again
+    Write-Log 'Testing the import of every plan (about two minutes, each test copy is deleted)...' 'STEP'
+    $direct = 0; $rebuilt = 0; $none = 0; $left = 0
+    foreach ($p in $Catalog) {
+        $tmpGuid = [guid]::NewGuid().ToString(); $st = $null
         try {
-            $st = Get-StagedPlan $probe
+            $st = Get-StagedPlan $p
             $a = Invoke-PowerCfg @('/import', $st.Path, $tmpGuid)
-            $okA = Test-SchemeExists $tmpGuid
-            Write-Log ("Test powercfg /import: exit {0}, scheme created: {1}" -f $a.ExitCode, $okA) $(if ($okA) { 'OK' } else { 'ERROR' })
-            if ($okA) { Invoke-PowerCfg @('/delete', $tmpGuid) | Out-Null }
+            if (Test-SchemeExists $tmpGuid) { $direct++ }
             else {
-                $c = Import-PlanByRebuild -StagedPath $st.Path -TargetGuid $tmpGuid -Name 'Alchemy diagnostic test'
-                $okC = Test-SchemeExists $tmpGuid
-                Write-Log ("Test rebuild mode: scheme created: {0}" -f $okC) $(if ($okC) { 'OK' } else { 'ERROR' })
-                if ($okC) { Invoke-PowerCfg @('/delete', $tmpGuid) | Out-Null }
+                $c = Import-PlanByRebuild -StagedPath $st.Path -TargetGuid $tmpGuid -Name 'Alchemy diagnostic test' -Hash $st.Hash
+                if ($c -and (Test-SchemeExists $tmpGuid)) { $rebuilt++; Write-Log ("  {0}: import refused ({1}); rebuild works" -f $p.DisplayName, $a.Output) -Quiet }
+                else { $none++; Write-Log ("  {0}: cannot be installed on this PC. powercfg said: {1}" -f $p.DisplayName, $a.Output) 'ERROR' }
             }
-            Remove-Staged $st.Path
-        } catch { Write-Log "Test failed: $($_.Exception.Message)" 'ERROR' }
+        } catch { $none++; Write-Log "  Test failed: $($p.File.Name) - $($_.Exception.Message)" 'ERROR' }
+        finally {
+            if (Test-SchemeExists $tmpGuid) { Invoke-PowerCfg @('/delete', $tmpGuid) | Out-Null }
+            if (Test-SchemeExists $tmpGuid) { $left++; Write-Log "  Test copy could not be deleted: $tmpGuid" 'ERROR' }
+            if ($st) { Remove-Staged $st.Path }
+        }
     }
+    Write-Log ("Import test: {0} by powercfg /import, {1} by rebuild, {2} failed (of {3})." -f $direct, $rebuilt, $none, $Catalog.Count) $(if ($none) { 'ERROR' } else { 'OK' })
+    if ($none -or $bad -or $left) { $script:ExitCode = 4 }
     Write-Log 'Diagnostics finished. Attach the log file below to your GitHub issue.' 'OK'
+}
+function Get-SchemeName {
+    # Name from the registry: powercfg /list loses characters such as the trademark sign.
+    param([string]$Guid, [string]$Fallback)
+    $n = [string](Get-ItemProperty -LiteralPath "Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\$Guid" -ErrorAction SilentlyContinue).FriendlyName
+    $m = [regex]::Match($n, '^@[^,]+,-?\d+,(.*)$'); if ($m.Success) { $n = $m.Groups[1].Value }
+    if ($n -and -not $n.StartsWith('@')) { return $n.Trim() }
+    return $Fallback
+}
+function Test-SchemeMatchesPlan {
+    # True only when the installed scheme holds exactly the values of the plan, nothing more and nothing less.
+    param([string]$Guid, $Settings)
+    $root = "Registry::HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes\$Guid"
+    $have = @{}
+    foreach ($sub in @(Get-ChildItem -LiteralPath $root -ErrorAction SilentlyContinue)) {
+        foreach ($k in @($sub) + @(Get-ChildItem -LiteralPath $sub.PSPath -ErrorAction SilentlyContinue)) {
+            $q = Get-ItemProperty -LiteralPath $k.PSPath -ErrorAction SilentlyContinue
+            if (-not $q) { continue }
+            $ac = ConvertTo-UInt32Value $q.ACSettingIndex; $dc = ConvertTo-UInt32Value $q.DCSettingIndex
+            if ($null -eq $ac -and $null -eq $dc) { continue }
+            $parent = $(if ($k.PSPath -eq $sub.PSPath) { $GUID_NO_SUBGRP } else { $sub.PSChildName })
+            $have[("$parent/$($k.PSChildName)").ToLower()] = "$ac/$dc"
+        }
+    }
+    if ($have.Count -ne @($Settings).Count) { return $false }
+    foreach ($s in $Settings) { if ($have["$($s.Sub)/$($s.Setting)"] -ne "$($s.AC)/$($s.DC)") { return $false } }
+    return $true
 }
 function Invoke-Cleanup {
     param($Catalog)
     Write-Log 'Looking for duplicate copies created by older versions of this tool...' 'STEP'
     $active = Get-ActiveSchemeGuid
     $stable = @($Catalog | ForEach-Object { if ($_.Guid) { $_.Guid.ToLower() } })
-    # Match by plan name, but never touch built-in schemes or generic Microsoft names.
-    $generic = @('high performance', 'ultimate performance', 'balanced', 'power saver')
-    $names = @($Catalog | ForEach-Object { $_.FriendlyName } | Where-Object { $_ -and ($generic -notcontains $_.ToLower()) })
-    $targets = @()
+    # A scheme is a duplicate only if all of these hold: same name as a plan of this repo, exactly the
+    # same values, and this tool's own copy is installed with exactly the same values too.
+    # Everything else is left alone.
+    $targets = @(); $kept = 0
     foreach ($s in (Get-SchemeList)) {
         if ($BuiltInSchemes -contains $s.Guid) { continue }
         if ($stable -contains $s.Guid) { continue }
         if ($s.Guid -eq $active) { continue }
-        if ($names -contains $s.Name) { $targets += $s }
+        $name = Get-SchemeName -Guid $s.Guid -Fallback $s.Name
+        $same = @($Catalog | Where-Object { $_.FriendlyName -and $_.FriendlyName -eq $name })
+        if ($same.Count -eq 0) { continue }
+        $isCopy = $false
+        foreach ($p in $same) {
+            if (-not $p.Guid -or -not (Test-SchemeExists $p.Guid)) { continue }
+            $values = Get-PublishedSettings $p.Sha256
+            if ($values -and (Test-SchemeMatchesPlan -Guid $s.Guid -Settings $values) -and (Test-SchemeMatchesPlan -Guid $p.Guid -Settings $values)) { $isCopy = $true }
+        }
+        if ($isCopy) { $targets += $s } else { $kept++ }
     }
+    if ($kept -gt 0) { Write-Log ("{0} plan(s) share a name with a plan of this repo but are not an exact copy of an installed one. They are left alone." -f $kept) }
     if ($targets.Count -eq 0) { Write-Log 'Nothing to clean up.' 'OK'; return }
     Write-Host ''
     foreach ($t in $targets) { Write-Host ("    {0}  {1}" -f $t.Guid, $t.Name) }
@@ -677,4 +775,4 @@ switch ($Mode) {
     'Restore'   { Invoke-Restore }
     default     { Invoke-Apply $catalog }
 }
-Exit-Tool 0
+Exit-Tool $script:ExitCode

@@ -32,12 +32,13 @@ rem --- Remove the downloaded-from-internet mark from the tool files ---
 "%PS%" -NoProfile -ExecutionPolicy Bypass -Command "Get-ChildItem -LiteralPath $env:TOOLDIR -Recurse -File | Unblock-File -ErrorAction SilentlyContinue" >nul 2>&1
 
 "%PS%" -NoProfile -ExecutionPolicy Bypass -File "%~dp0PowerPlanTool.ps1" -Mode Diagnose
-if errorlevel 1 (
+set "RC=%errorlevel%"
+if not "%RC%"=="0" (
   echo.
-  echo  The tool did not finish ^(exit code %errorlevel%^).
+  echo  Something did not work ^(exit code %RC%^).
   echo  If you saw "running scripts is disabled" your PC has a script policy set by an administrator.
   echo  Logs are in the "logs" folder next to this file. Attach them to a GitHub issue.
   echo.
   pause
 )
-endlocal
+endlocal & exit /b %RC%
