@@ -5,6 +5,10 @@ The 39 Windows power plans tested in the video, the script that applies any of t
 > [!WARNING]
 > Some of these plans can trigger a blue screen (BSOD) or instability on certain hardware. Apply at your own risk. Create a System Restore Point first; the apply script does this for you. Recovery steps are in [Restore to default](#restore-to-default).
 
+> [!CAUTION]
+> **Known problems, fix in progress.** On my own PC (Windows 11 25H2) the current script imported 23 of the 39 plans and failed on the other 16.
+> Do not use `[C]` in the menu for now. It looks for duplicates by name only, so it can offer to delete plans you added yourself.
+
 > [!IMPORTANT]
 > **Import issues on recent Windows 11 builds (24H2 / 25H2 / 26H2): new v2 scripts.**
 > The original script ran `powercfg /import` directly on the downloaded file and trusted its exit code.
